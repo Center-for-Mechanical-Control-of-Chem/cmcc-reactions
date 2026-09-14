@@ -57,8 +57,11 @@ from McUtils.Scaffolding import NumpyTreeArchive
 GOST_LEVELS = (100, 200, 500, 1000)
 GOST_PAIRS = tuple(zip(GOST_LEVELS[:-1], GOST_LEVELS[1:]))  # (100,200), (200,500), (500,1000)
 
+# FILENAME_RE = re.compile(
+#     r"^(?P<idx0>-?\d+)_(?P<idx1>-?\d+)_(?P<system>[^_]+)_(?P<tag>nf|gost_(?:100|200|500|1000))\.out$"
+# )
 FILENAME_RE = re.compile(
-    r"^(?P<idx0>-?\d+)_(?P<idx1>-?\d+)_(?P<system>[^_]+)_(?P<tag>nf|gost_(?:100|200|500|1000))\.out$"
+    r"^(?P<idx0>-?\d+)_(?P<idx1>-?\d+)_(?P<system>(([^_]+)|(P_[^_]+)))_(?P<tag>nf|gost_(?:100|200|500|1000))\.out$"
 )
 
 BOHR_TO_ANGSTROM = UnitsData.convert("BohrRadius", "Angstroms")
