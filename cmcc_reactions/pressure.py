@@ -1,113 +1,239 @@
 """
-Compute the RMSD between two molecular structures loaded through
-`Psience.Molecools.Molecule`.
+Batch RMSD dataset + conformer archive builder for directory trees like
 
-Drafted for a one-off comparison of
+    sharon_new/
+      R/
+        outputs/
+          0_99/0/0_0_R_gost_1000.out
+                  0_0_R_gost_100.out
+                  0_0_R_gost_200.out
+                  0_0_R_gost_500.out
+                  0_0_R_nf.out
+          0_99/1/...
+          100_199/...
+      TS/
+        outputs/...
 
-    /Users/Mark/Downloads/aaa/97_2_R_gost_1000.out
-    /Users/Mark/Downloads/aaa/97_2_R_nf.out
+Walks `root` at any depth -- the "0_99"/"100_199" bucket dirs and the
+per-index subfolders aren't load-bearing here, only the filenames are (and
+indeed the actual naming on disk turns out to skip the "outputs/" level in
+at least one sample, which is exactly why this doesn't hardcode the tree
+shape). It finds every Q-Chem `.out` file matching
 
-both of which are Q-Chem job output files (`.out`), so `Molecule.from_file`
-needs an explicit `mode="qchem"` -- the extension isn't in
-`Molecule.get_file_format_dispatchers()`, so it can't be auto-detected the
-way `.log`/`.fchk`/`.xyz`/etc. can. `mode` defaults to `"qchem"` here but can
-be overridden (or set per-file with `mode1`/`mode2`) for other formats.
+    {idx0}_{idx1}_{system}_{tag}.out
+
+with `tag` in {"nf", "gost_100", "gost_200", "gost_500", "gost_1000"}
+(other tags such as "xhcff", and non-.out siblings like .inp/.job/.mol, are
+ignored), and for each `system` ("R", "TS", ...) found:
+
+  - loads every matching file as a `Psience.Molecools.Molecule` (mode="qchem")
+  - computes RMSD (Eckart-embedded, via `Molecule.get_rmsd`) for
+      * every present nf-vs-gost_<level> pair
+      * every present adjacent gost_<level>-vs-gost_<level'> pair among
+        (100, 200), (200, 500), (500, 1000)
+  - writes a long-format RMSD dataset (idx0, idx1, comparison, rmsd_bohr,
+    rmsd_angstrom) to "<out>/<system>_rmsd_dataset.pkl" via `pandas.to_pickle`
+  - writes the atoms/coords for every loaded structure to
+    "<out>/<system>_conformers.npz" as a `McUtils.Scaffolding.NumpyTreeArchive`,
+    keyed "<idx0>_<idx1>" -> {"nf": {"atoms":.., "coords":..}, "100": {...}, ...}
+
+Usage:
+    python batch_rmsd_dataset.py /path/to/sharon_new --out /path/to/outdir
+    python batch_rmsd_dataset.py /path/to/sharon_new --out out --systems R TS
 """
 
+import argparse
+import re
+from collections import defaultdict
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 
 from Psience.Molecools import Molecule
 from McUtils.Data import UnitsData
+from McUtils.Scaffolding import NumpyTreeArchive
 
-def structure_rmsd(
-        file1,
-        file2,
-        mode="qchem",
-        mode1=None,
-        mode2=None,
-        sel=None,
-        embed=True,
-        embedding_sel=None,
-        mass_weighted=False,
-        units="BohrRadius",
-        load_options=None,
-):
+GOST_LEVELS = (100, 200, 500, 1000)
+GOST_PAIRS = tuple(zip(GOST_LEVELS[:-1], GOST_LEVELS[1:]))  # (100,200), (200,500), (500,1000)
+
+FILENAME_RE = re.compile(
+    r"^(?P<idx0>-?\d+)_(?P<idx1>-?\d+)_(?P<system>[^_]+)_(?P<tag>nf|gost_(?:100|200|500|1000))\.out$"
+)
+
+BOHR_TO_ANGSTROM = UnitsData.convert("BohrRadius", "Angstroms")
+
+
+def find_structure_files(root):
     """
-    Load two structures as `Molecule` objects and return the RMSD between
-    them (after Eckart-embedding onto a common frame by default, via
-    `Molecule.get_rmsd`).
+    Walk `root` recursively and yield `(system, idx0, idx1, tag, path)` for
+    every `.out` file matching `{idx0}_{idx1}_{system}_{tag}.out`. Anything
+    that doesn't match (other tags/extensions, stray files) is silently
+    skipped.
 
-    :param file1: path to the first structure file
-    :type file1: str
-    :param file2: path to the second structure file
-    :type file2: str
-    :param mode: file format passed to `Molecule.from_file` for both files
-        (e.g. `"qchem"`, `"log"`, `"fchk"`, `"xyz"`, ...); ignored for a file
-        if `mode1`/`mode2` is given instead
-    :type mode: str | None
-    :param mode1: format override for `file1`
-    :type mode1: str | None
-    :param mode2: format override for `file2`
-    :type mode2: str | None
-    :param sel: atom indices to restrict the RMSD comparison to
-    :type sel: Iterable[int] | None
-    :param embed: whether to Eckart-embed both structures onto a common
-        frame before comparing (translation + rotation only; no reflection)
-    :type embed: bool
-    :param embedding_sel: atom indices to use for the embedding fit, if
-        different from `sel`
-    :type embedding_sel: Iterable[int] | None
-    :param mass_weighted: whether to mass-weight the displacement before
-        computing the RMSD
-    :type mass_weighted: bool
-    :param units: units to report the RMSD in; anything `McUtils.Data.UnitsData`
-        can convert `"BohrRadius"` into (`Molecule.coords`, and hence
-        `get_rmsd`, is natively in Bohr), e.g. `"Angstroms"`; pass `None` or
-        `"BohrRadius"` to leave it in Bohr
-    :type units: str | None
-    :param load_options: extra keyword arguments forwarded to `Molecule.from_file`
-        for both files (parsing options, `coordinate_filter`, etc.)
-    :type load_options: dict | None
-    :return: `(rmsd, mol1, mol2)`, the RMSD value and the two loaded `Molecule` objects
-    :rtype: tuple[float, Molecule, Molecule]
+    :param root: directory to walk
+    :type root: str | Path
+    :rtype: Iterator[tuple[str, str, str, str, Path]]
     """
+    root = Path(root)
+    for path in sorted(root.rglob("*.out")):
+        m = FILENAME_RE.match(path.name)
+        if m:
+            yield m["system"], m["idx0"], m["idx1"], m["tag"], path
 
-    load_options = {} if load_options is None else load_options
 
-    mol1 = Molecule.from_file(file1, mode=mode1 if mode1 is not None else mode, **load_options)
-    mol2 = Molecule.from_file(file2, mode=mode2 if mode2 is not None else mode, **load_options)
+def discover_systems(root):
+    """The distinct `system` labels (e.g. `["R", "TS"]`) found under `root`."""
+    return sorted({sys_name for sys_name, *_ in find_structure_files(root)})
 
-    if len(mol1.atoms) != len(mol2.atoms):
-        raise ValueError(
-            f"structures have different atom counts ({len(mol1.atoms)} vs {len(mol2.atoms)}); "
-            f"can't compute an RMSD between them"
+
+def group_by_index(root, system):
+    """
+    `{(idx0, idx1): {tag: path}}` for every matching file under `root`
+    belonging to `system`.
+    """
+    groups = defaultdict(dict)
+    for sys_name, idx0, idx1, tag, path in find_structure_files(root):
+        if sys_name == system:
+            groups[(idx0, idx1)][tag] = path
+    return groups
+
+
+def _rmsd_both_units(mol_a, mol_b):
+    rmsd_bohr = float(mol_a.get_rmsd(mol_b))
+    return rmsd_bohr, rmsd_bohr * BOHR_TO_ANGSTROM
+
+
+def build_system_dataset(root, system, verbose=True):
+    """
+    Build the RMSD records and conformer tree for one `system` ("R"/"TS"/...)
+    found under `root`.
+
+    :param root: directory to walk
+    :type root: str | Path
+    :param system: the system label to filter to (e.g. "R" or "TS")
+    :type system: str
+    :param verbose: whether to print per-group progress and any parse/mismatch warnings
+    :type verbose: bool
+    :return: `(records, conformers)`; `records` is a list of row dicts ready
+        for `pandas.DataFrame.from_records`, `conformers` is the nested
+        `{"idx0_idx1": {"nf": {"atoms":.., "coords":..}, "100": {...}, ...}}`
+        dict ready for `NumpyTreeArchive.from_tree`
+    :rtype: tuple[list[dict], dict]
+    """
+    groups = group_by_index(root, system)
+
+    records = []
+    conformers = {}
+    n_groups = len(groups)
+    for n, ((idx0, idx1), tags) in enumerate(
+            sorted(groups.items(), key=lambda kv: (int(kv[0][0]), int(kv[0][1])))
+    ):
+        if verbose:
+            print(f"[{system}] {n + 1}/{n_groups}  {idx0}_{idx1}  ({', '.join(sorted(tags))})")
+
+        mols = {}
+        for tag, path in tags.items():
+            try:
+                mols[tag] = Molecule.from_file(str(path), mode="qchem")
+            except Exception as e:
+                print(f"  ! failed to parse {path}: {e}")
+
+        conf_entry = {}
+        if "nf" in mols:
+            conf_entry["nf"] = {"atoms": np.asarray(mols["nf"].atoms), "coords": mols["nf"].coords}
+        for level in GOST_LEVELS:
+            tag = f"gost_{level}"
+            if tag in mols:
+                conf_entry[str(level)] = {"atoms": np.asarray(mols[tag].atoms), "coords": mols[tag].coords}
+        if conf_entry:
+            conformers[f"{idx0}_{idx1}"] = conf_entry
+
+        def add_record(comparison, mol_a, mol_b):
+            if len(mol_a.atoms) != len(mol_b.atoms) or tuple(mol_a.atoms) != tuple(mol_b.atoms):
+                print(f"  ! {idx0}_{idx1} {comparison}: mismatched atoms, skipping")
+                return
+            rmsd_bohr, rmsd_ang = _rmsd_both_units(mol_a, mol_b)
+            records.append({
+                "idx0": int(idx0), "idx1": int(idx1), "comparison": comparison,
+                "rmsd_bohr": rmsd_bohr, "rmsd_angstrom": rmsd_ang,
+            })
+
+        if "nf" in mols:
+            for level in GOST_LEVELS:
+                tag = f"gost_{level}"
+                if tag in mols:
+                    add_record(f"nf_vs_gost{level}", mols["nf"], mols[tag])
+
+        for lo, hi in GOST_PAIRS:
+            tag_lo, tag_hi = f"gost_{lo}", f"gost_{hi}"
+            if tag_lo in mols and tag_hi in mols:
+                add_record(f"gost{lo}_vs_gost{hi}", mols[tag_lo], mols[tag_hi])
+
+    return records, conformers
+
+
+def build_rmsd_outputs(root, out_dir, systems=None, verbose=True):
+    """
+    Build and save the RMSD dataset (`<out_dir>/<system>_rmsd_dataset.pkl`,
+    a pickled `pandas.DataFrame`) and conformer archive
+    (`<out_dir>/<system>_conformers.npz`, a `NumpyTreeArchive`) for each
+    `system` in `systems` (autodetected under `root` if not given).
+
+    :param root: root directory to walk (e.g. `.../sharon_new`)
+    :type root: str | Path
+    :param out_dir: directory to write the `.pkl`/`.npz` outputs into (created if missing)
+    :type out_dir: str | Path
+    :param systems: system labels to process; autodetected from the filenames under `root` if `None`
+    :type systems: Iterable[str] | None
+    :param verbose: whether to print progress
+    :type verbose: bool
+    :return: `{system: (dataframe, conformers_dict)}`
+    :rtype: dict[str, tuple[pandas.DataFrame, dict]]
+    """
+    root = Path(root)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if systems is None:
+        systems = discover_systems(root)
+        if verbose:
+            print(f"discovered systems: {systems}")
+
+    results = {}
+    for system in systems:
+        records, conformers = build_system_dataset(root, system, verbose=verbose)
+
+        df = pd.DataFrame.from_records(
+            records, columns=["idx0", "idx1", "comparison", "rmsd_bohr", "rmsd_angstrom"]
         )
-    if tuple(mol1.atoms) != tuple(mol2.atoms):
-        raise ValueError(
-            f"structures have mismatched atom orderings ({mol1.atoms} vs {mol2.atoms}); "
-            f"align/reorder them first (see `Molecule.align_molecule`) or pass `sel`"
-        )
+        dataset_path = out_dir / f"{system}_rmsd_dataset.pkl"
+        df.to_pickle(dataset_path)
 
-    rmsd = mol1.get_rmsd(
-        mol2,
-        sel=sel,
-        embed=embed,
-        embedding_sel=embedding_sel,
-        mass_weighted=mass_weighted,
-    )
+        conformers_path = out_dir / f"{system}_conformers.npz"
+        NumpyTreeArchive.from_tree(conformers).save(str(conformers_path))
 
-    if units is not None and units.lower() not in ("bohrradius", "bohr", "au", "a.u.", "atomicunitoflength"):
-        rmsd = rmsd * UnitsData.convert("BohrRadius", units)
+        if verbose:
+            print(f"[{system}] {len(df)} rmsd records, {len(conformers)} conformer groups")
+            print(f"[{system}] wrote {dataset_path}")
+            print(f"[{system}] wrote {conformers_path}")
 
-    return rmsd, mol1, mol2
+        results[system] = (df, conformers)
+
+    return results
 
 
-if __name__ == "__main__":
-    f1 = "/Users/Mark/Downloads/aaa/97_2_R_gost_1000.out"
-    f2 = "/Users/Mark/Downloads/aaa/97_2_R_nf.out"
-
-    rmsd_bohr, m1, m2 = structure_rmsd(f1, f2, units="BohrRadius")
-    rmsd_ang, _, _ = structure_rmsd(f1, f2, units="Angstroms")
-
-    print(f"{f1}\nvs\n{f2}")
-    print(f"RMSD (Eckart-embedded): {rmsd_bohr:.6f} Bohr  =  {rmsd_ang:.6f} Angstrom")
+# def main():
+#     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+#     parser.add_argument("root", help="root directory to walk (e.g. .../sharon_new)")
+#     parser.add_argument("--out", default=".", help="output directory for the .pkl/.npz files (default: cwd)")
+#     parser.add_argument("--systems", nargs="*", default=None,
+#                          help="system labels to process (default: autodetect, e.g. R TS)")
+#     parser.add_argument("--quiet", action="store_true", help="suppress progress output")
+#     args = parser.parse_args()
+#
+#     run(args.root, args.out, systems=args.systems, verbose=not args.quiet)
+#
+#
+# if __name__ == "__main__":
+#     main()
