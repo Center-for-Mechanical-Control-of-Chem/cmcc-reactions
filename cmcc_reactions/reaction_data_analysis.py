@@ -7,6 +7,7 @@ import glob
 import itertools
 import multiprocessing
 from scipy.optimize import least_squares
+from scipy.stats import gaussian_kde
 
 import rdkit.Chem.AllChem as Chem
 from McUtils.ExternalPrograms import RDMolecule
@@ -29,6 +30,14 @@ __all__ = [
     "load_distortion",
     "enumerate_result_set",
     "get_reactant_and_ts"
+]
+
+COLOR_PALETTE = [
+    plt.prep_color(palette='default', index=0),
+    plt.prep_color(palette='default', index=1),
+    plt.prep_color(palette='pastel', index=3),
+    plt.prep_color(palette='default', index=3),
+    plt.prep_color(palette='default', index=4)
 ]
 
 ignored_paths = {'atoms'}
@@ -771,18 +780,35 @@ class BarrierHeightDataset:
     def plot(self, color=None, force_units="Picojoules/Meters", figure=None, plot_baseline=None, baseline=0,
              baseline_styles=None,
              direction_markers=None,
+             sort_magnitudes=False,
+             use_abs=False,
              **etc):
         if color is None and self.force_magnitudes is not None:
             force_units = force_units.replace("newtons", "Newtons").replace("Newtons", "joules/Meters")
             color = self.force_magnitudes * UnitsData.convert("Hartrees/BohrRadius", force_units)
+            if use_abs:
+                color = np.abs(color)
 
         if plot_baseline is None:
             plot_baseline = figure is None
 
         barr = self.barriers * UnitsData.convert("Hartrees", "Kilocalories/Mole")
         delt = self.deltas * UnitsData.convert("Hartrees", "Kilocalories/Mole")
-        labs = [r"$E_a^\text{solv}$ (kcal mol$^{-1}$)", r"$\Delta E_a^\text{mech}$ (kcal mol$^{-1}$)"]
+        labs = [
+            # r"$\Delta E^{\ddagger}({\vec{F}=0})$ (kcal mol$^{-1}$)",
+            # r"$\Delta E^{\ddagger}_{\vec{F}=0}$ (kcal mol$^{-1}$)",
+            r"$\Delta E^{\ddagger} \left[\vec{F}=0\right]$ (kcal mol$^{-1}$)",
+            # r"$\Delta \Delta E^{\ddagger}_\text{mech.}$ (kcal mol$^{-1}$)"
+            # r"$\Delta \Delta E^{\ddagger}_{\vec{F}=\vec{F}_\text{ext}}$ (kcal mol$^{-1}$)",
+            r"$\Delta \Delta E^{\ddagger} \left[\vec{F}=\vec{F}_\text{ext}\right]$ (kcal mol$^{-1}$)"
+        ]
+
         if direction_markers is None:
+            if sort_magnitudes:
+                ord = np.argsort(-np.abs(self.force_magnitudes))
+                barr = barr[ord,]
+                delt = delt[ord,]
+                color = color[ord,]
             figure = plt.ScatterPlot(barr, delt,
                                      **(
                                              dict(
@@ -1288,6 +1314,11 @@ def animate_ts(opt, fmrd=0, **etc):
 def animate_fmrd(opt, fmrd=0, **etc):
     return opt.animate_fmrd_direction(fmrd, **(dict(embedding_indices=[0, 1, 2, 3, 4]) | etc))
 
+def kbt_acceleration(factor, temp=298):
+    return np.log(factor) * temp * UnitsData.convert("BoltzmannConstant", ("KiloCalories/Mole", "InverseKelvins"))
+
+def kbT_mag(temp):
+    return temp * UnitsData.convert("BoltzmannConstant", ("KiloCalories/Mole", "InverseKelvins"))
 
 eh2kcal = UnitsData.convert("Hartrees", "Kilocalories/Mole")
 def plot_dataset_histogram(ds, magnitudes=(50, 100, 200), use_abs=True,
@@ -1303,20 +1334,40 @@ def plot_dataset_histogram(ds, magnitudes=(50, 100, 200), use_abs=True,
                            ts_thresh=0,
                            rx_thresh=-0.1,
                            scaling=1,
+                           orientation='vertical',
                            density=False,
                            normalize=False,
                            labels=True,
+                           plot_kde=False,
+                           only_kde=False,
+                           range=None,
+                           kde_points=200,
+                           kde_style=None,
                            return_histograms=False,
                            **etc):
     if color_generator is None:
-        color_generator = lambda i: plt.prep_color(palette='default', index=i)+"aa"
+        color_generator = lambda i: (
+                                        plt.prep_color(palette='default', index=i)
+                                            if i > 2 else
+                                        COLOR_PALETTE[i]
+                                    ) + "aa"
+    if kde_style is None:
+        kde_style = dict(linestyle='-', linewidth=2)
     figure = figure
     base_styles = (dict(
                 # plot_label='rigid',
                 plot_legend=True,
-                legend_style={'frameon':False},
-                image_size=800,
-                axes_labels=[r'$\Delta\Delta E_a$ (kcal mol$^{-1}$)', 'Counts']
+                legend_style={
+                    'frameon':False,
+                    'fontsize':13,
+                    'loc':'upper left'
+                },
+                image_size=[440, 250],
+                axes_labels=[
+                    # r'$\Delta \Delta E^{\ddagger}_\text{mech.}$ (kcal mol$^{-1}$)',
+                    r"$\Delta \Delta E^{\ddagger} \left[\vec{F}=\vec{F}_\text{ext}\right]$ (kcal mol$^{-1}$)",
+                    r'N$_\text{occurence}$'
+                ]
             ) | etc) if figure is None else etc
     if conv is None:
         conv = UnitsData.convert("Hartrees", "Kilocalories/Mole")
@@ -1326,6 +1377,10 @@ def plot_dataset_histogram(ds, magnitudes=(50, 100, 200), use_abs=True,
         labels = [None for m in magnitudes]
     hists = {}
     image_size, padding = base_styles.pop('image_size', None), base_styles.pop('padding', None)
+    filled = None
+    base_kde_style = kde_style
+
+    datasets = []
     for i,m in enumerate(magnitudes):
         subds = filter_d2(ds,
                          rx_max=rx_max, ts_max=ts_max,
@@ -1340,21 +1395,98 @@ def plot_dataset_histogram(ds, magnitudes=(50, 100, 200), use_abs=True,
         prop = getattr(subds, property) * conv
         if filter is not None:
             prop = filter(prop)
-        figure = plt.HistogramPlot(
-            prop,
-            bins=bins,
-            figure=figure,
-            color=color_generator(i),
-            weights=None if scaling is None else np.full(len(prop), scaling),
-            invert=(density and scaling is not None and scaling < 1),
-            normalize=normalize,
-            label=labels[i],
-            density=density,
-            image_size=image_size,
-            padding=padding,
-            **(base_styles if i == 0 else {})
-        )
-        hists[i] = figure.graphics
+
+        datasets.append(prop)
+
+    if range is None:
+        range = [min(np.min(p) for p in datasets), max(np.max(p) for p in datasets)]
+
+    for i,prop in enumerate(datasets):
+
+        weights = None if scaling is None else np.full(len(prop), scaling)
+        color = color_generator(i)
+
+        if only_kde:
+            plot_kde = True
+
+        if not only_kde:
+            f = plt.HistogramPlot(
+                prop,
+                bins=bins,
+                figure=figure,
+                color=color,
+                weights=weights,
+                range=range,
+                invert=(density and scaling is not None and scaling < 1),
+                normalize=normalize,
+                label=labels[i],
+                density=density,
+                image_size=image_size,
+                padding=padding,
+                orientation=orientation,
+                **(base_styles if i == 0 else {})
+            )
+            hists[i] = f.graphics
+            if figure is None:
+                figure = f
+        else:
+            kde_style = dict(
+                label=labels[i],
+                image_size=image_size,
+                padding=padding
+            ) | (base_styles if i == 0 else {}) | base_kde_style
+
+        if plot_kde and len(prop) > 1:
+            # figure out the bin geometry actually used so the KDE curve
+            # can be rescaled onto the same axis as the histogram bars
+            counts, edges = np.histogram(prop, bins=bins, weights=weights, density=density, range=range)
+            bin_width = edges[1] - edges[0]
+
+            kde = gaussian_kde(prop)
+            xs = np.linspace(edges[0], edges[-1], kde_points)
+            ys = kde(xs)
+
+            scale_factor = 1 if scaling is None else scaling
+            if density:
+                ys = ys * scale_factor
+            else:
+                ys = ys * len(prop) * bin_width * scale_factor
+
+            if normalize and counts.max() > 0:
+                ys = ys / counts.max()
+            if filled is None:
+                filled = kde_style.pop('filled', False)
+            if filled:
+                if orientation == 'horizontal':
+                    pt = plt.HorizontalFilledPlot
+                else:
+                    pt = plt.FilledPlot
+                f = pt(
+                    xs, ys,
+                    **(
+                            dict(
+                                figure=figure,
+                                color=color,
+                                label=None
+                            ) | kde_style
+                    )
+                )
+                if figure is None: figure = f
+            else:
+                if orientation == 'horizontal':
+                    xs, ys = ys, xs
+                f = plt.Plot(
+                    xs, ys,
+                    **(
+                            dict(
+                                figure=figure,
+                                color=color,
+                                label=None
+                            ) | kde_style
+                    )
+                )
+                if figure is None: figure = f
+
     if return_histograms:
         return figure, hists
     else:
@@ -1523,12 +1655,14 @@ def format_group_table(labs, dists, return_formatter=False,
     else:
         return formatter, format_data
 def plot_group_means(labs, dist):
-    return plt.ScatterPlot(*np.array(dist).T, axes_labels=[r'$\Delta\Delta E_a$ (kcal mol$^{-1}$)', ' Standard Deviation'])
+    return plt.ScatterPlot(*np.array(dist).T,
+                           axes_labels=[r'$\Delta\Delta E_a$ (kcal mol$^{-1}$)', ' Standard Deviation'])
 def add_keys(d2_reg):
     d2_reg_keyed = d2_reg.add_aggregation_fields(
         diop_func=np.array([" ".join(d) for d in d2_reg.dienophile_functionalizations]),
         dien_func=np.array([" ".join(d) for d in d2_reg.diene_functionalizations]),
-        d_path=np.array(["/".join(d) for d in d2_reg.data_ids])
+        d_path=np.array(["/".join(d) for d in d2_reg.data_ids]),
+        m_path=np.array([d[0] for d in d2_reg.data_ids]),
         # pool=None
     )
     return d2_reg_keyed
@@ -1589,81 +1723,109 @@ def get_compliances(mol,
                     normalize=False,
                     return_expansion=False,
                     use_obliques=False,
-                    nonzero_cutoff=1e-14,
+                    nonzero_cutoff=1e-15,
+                    relocalize=True,
+                    use_full_hessian=True,
                     distance_units=None,
                     force_units=None,
+                    inv_mode='new',
                     modes_filter=None):
-    if not use_modes:
-        if internals is not None:
-            mol_int = mol.modify(internals=internals)
-        elif use_zmatrix:
-            mol_int = mol.modify(internals=mol.get_bond_zmatrix())
-        else:
-            if include_covalent_data:
-                base_internals = mol.get_bond_graph_internals(
-                    include_fragments=False,
-                    include_dihedrals=include_covalent_dihedrals
-                )
-            else:
-                base_internals = []
-            enum_internals = [tuple(x) for x in nput.combination_indices(len(mol.atoms), 2)]
-            if distance_order:
-                dm = nput.distance_matrix(mol.coords)
-                bonds = {frozenset(b[:2]) for b in mol.bonds}
-                atoms = mol.atoms
-                enum_internals = sorted(enum_internals,
-                                        key=lambda i: (
-                                            i not in bonds,
-                                            (atoms[i[0]] == "H" or atoms[i[1]] == "H"),
-                                            dm[i[0], i[1]]
-                                        ))
-
-            base_internals = list(itut.delete_duplicates(
-                base_internals + enum_internals,
-                key=lambda x: coordops.canonicalize_internal(x)
-            ))
-            mol_int = mol.modify(
-                internals={'primitives': base_internals,
-                           'relocalize':True}
-            )
-    else:
-        mol_int = mol
-
-    modes = mol.get_normal_modes(use_internals=False, project_transrot=True)
-    if modes_filter is not None:
-        mask = modes_filter(modes.freqs * UnitsData.hartrees_to_wavenumbers)
-        modes = modes[np.where(mask)[0]]
-
-    if use_modes:
-        H = modes.compute_hessian('modes')
-        G = modes.compute_gmatrix('modes')
-        J = modes.coords_by_modes
-        if use_obliques:
-            from Psience.Modes import ObliqueModeGenerator
-            H, _, u, ui = ObliqueModeGenerator(H, G).run()
-            if return_expansion:
-                mol.oblique_transformation = (u, ui)
-                J = ui @ J
-    else:
-        H = modes.compute_hessian('coords')
+    if inv_mode == 'classic':
+        mol_int = mol.modify(
+            internals={'primitives': [tuple(x) for x in nput.combination_indices(len(mol.atoms), 2)]}
+        )
+        mol_int.potential_derivatives = [0, mol.potential_derivatives[1]]
+        H = mol_int.get_internal_potential_derivatives(order=2)[1]
+        inv_H = nput.frac_powh(H, -1)
         J = mol_int.get_cartesians_by_internals(order=1, strip_embedding=True)[0]
-        H = J @ H @ J.T
-        if use_obliques:
-            from Psience.Modes import ObliqueModeGenerator
-            H, _, u, ui = ObliqueModeGenerator(H, mol_int.get_gmatrix()).run()
-            if return_expansion:
-                mol_int.internals['oblique_transformation'] = (u, ui)
-                J = ui @ J
-    if normalize:
-        norms = np.linalg.norm(J, axis=1)
-        H = np.diag(1/norms) @ H @ np.diag(1/norms)
-        J = np.diag(1/norms) @ J
-    inv_H = nput.frac_powh(H, -1, nonzero_cutoff=nonzero_cutoff)
+    else:
+        if not use_modes:
+            if internals is not None:
+                mol_int = mol.modify(internals=internals)
+            elif use_zmatrix:
+                mol_int = mol.modify(internals=mol.get_bond_zmatrix())
+            else:
+                if include_covalent_data:
+                    base_internals = mol.get_bond_graph_internals(
+                        include_fragments=False,
+                        include_dihedrals=include_covalent_dihedrals
+                    )
+                else:
+                    base_internals = []
+                enum_internals = [tuple(x) for x in nput.combination_indices(len(mol.atoms), 2)]
+                if distance_order:
+                    dm = nput.distance_matrix(mol.coords)
+                    bonds = {frozenset(b[:2]) for b in mol.bonds}
+                    atoms = mol.atoms
+                    enum_internals = sorted(enum_internals,
+                                            key=lambda i: (
+                                                i not in bonds,
+                                                (atoms[i[0]] == "H" or atoms[i[1]] == "H"),
+                                                dm[i[0], i[1]]
+                                            ))
+
+                base_internals = list(itut.delete_duplicates(
+                    base_internals + enum_internals,
+                    key=lambda x: coordops.canonicalize_internal(x)
+                ))
+                mol_int = mol.modify(
+                    internals=(
+                        {'primitives': base_internals}
+                        | ({'relocalize':True} if relocalize else {})
+                    )
+                )
+        else:
+            mol_int = mol
+
+        modes = mol.get_normal_modes(use_internals=False, project_transrot=True)
+        if modes_filter is not None:
+            mask = modes_filter(modes.freqs * UnitsData.hartrees_to_wavenumbers)
+            modes = modes[np.where(mask)[0]]
+
+        if use_modes:
+            m2 = modes.make_mass_weighted()
+            proj = mol.get_translation_rotation_projector(mass_weighted=True)
+            # proj_i = mol.get_translation_rotation_projector(direction='inverse')
+            # print(proj_i.shape)
+            # print(modes.compute_gmatrix('coords').shape)
+            J = modes.coords_by_modes #@ proj_i.T
+            f2 = m2.compute_freqs()
+            H = np.diag(np.sign(f2) * f2**2)
+            Ji = proj.T @ m2.modes_by_coords
+            G = Ji.T @ Ji
+            if use_obliques:
+                from Psience.Modes import ObliqueModeGenerator
+                H, _, u, ui = ObliqueModeGenerator(H, G).run()
+                if return_expansion:
+                    mol.oblique_transformation = (u, ui)
+                    J = ui @ J
+        else:
+            if use_full_hessian:
+                H = mol_int.potential_derivatives[1]
+                J = mol_int.get_cartesians_by_internals(order=1, strip_embedding=True)[0]
+                if modes_filter is not None:
+                    J = J @ (modes.modes_by_coords @ modes.coords_by_modes)
+            else:
+                H = modes.compute_hessian('coords')
+                J = mol_int.get_cartesians_by_internals(order=1, strip_embedding=True)[0]
+            H = J @ H @ J.T
+            if use_obliques:
+                from Psience.Modes import ObliqueModeGenerator
+                H, _, u, ui = ObliqueModeGenerator(H, mol_int.get_gmatrix()).run()
+                if return_expansion:
+                    mol_int.internals['oblique_transformation'] = (u, ui)
+                    J = ui @ J
+        if normalize:
+            norms = np.linalg.norm(J, axis=1)
+            H = np.diag(1/norms) @ H @ np.diag(1/norms)
+            J = np.diag(1/norms) @ J
+        inv_H = nput.frac_powh(H, -1, nonzero_cutoff=nonzero_cutoff)
     if return_matrix:
         compliances = inv_H
     else:
         compliances = np.diag(inv_H)
 
+    # print(np.linalg.eigvalsh(H))
     if distance_units is not None:
         compliances = compliances * UnitsData.convert("BohrRadius", distance_units)
     if force_units is not None:
@@ -1790,10 +1952,10 @@ def plot_dataset_freq_comp(ds, wm=None, **etc):
         )
     )
 
-def extract_group_compliances(groups, nmax=None):
+def extract_group_compliances(groups, nmax=None, **compliance_options):
     fcache = {}
     return {
-        ds.d_path[0]: freq_comp_data(ds, freq_gen=get_compliances, fcache=fcache)
+        ds.d_path[0]: freq_comp_data(ds, freq_gen=lambda *a,**b:get_compliances(*a, **(compliance_options|b)), fcache=fcache)
         for k, ds in (
             itertools.islice(groups.items(), nmax)
                 if nmax is not None else
@@ -1801,10 +1963,10 @@ def extract_group_compliances(groups, nmax=None):
         )
     }
 
-def save_compliance_dataset(d2_reg, file, nmax=None):
+def save_compliance_dataset(d2_reg, file, nmax=None, **compliance_options):
     wah = get_dienophile_groups(d2_reg)
     dp_wah = wah[0].group_by_props('d_path')
-    data = extract_group_compliances(dp_wah, nmax)
+    data = extract_group_compliances(dp_wah, nmax, **compliance_options)
     return utils.write_tree(file, data)
 
 def _flatten_weight_block(rs_blocks):
@@ -1840,6 +2002,7 @@ def _get_group_blocks(ds_paths, compliance_data, idx, flatten=True):
         subblocks = _flatten_weight_block(subblocks)
     return subblocks
 def get_compliance_groups(d2_groups, compliance_data, flatten=True):
+    # if mode == 'aggregate':
     keys, mean_data = extract_group_means(d2_groups)
 
     rs_blocks = []
@@ -1857,29 +2020,50 @@ def get_compliance_groups(d2_groups, compliance_data, flatten=True):
         if block is not None:
             ts_blocks.append(block)
             mask[i] = True
-            subkeys.append(k)
+            # subkeys.append(k)
+    subkeys = np.array([s for i, s in enumerate(subkeys) if mask[i]])
     means = np.array([m[0] for i, m in enumerate(mean_data) if mask[i]])
     stds = np.array([m[1] for i, m in enumerate(mean_data) if mask[i]])
     return (subkeys, means, stds), rs_blocks, ts_blocks
 
-def get_compliance_means(rs_blocks, ts_blocks, use_abs=True, thresh=2.5e4):
+def get_compliance_means(rs_blocks, ts_blocks, use_abs=True,
+                         min_thresh=0,
+                         thresh=2.5e4, mean_function=None):
     if use_abs:
         rs_blocks = [np.abs(x) for x in rs_blocks]
         ts_blocks = [np.abs(x) for x in ts_blocks]
-        mask_r = [r[:, 0] < thresh for r in rs_blocks]
-        mask_t = [t[:, 0] < thresh for t in ts_blocks]
+        mask_r = [(r[:, 0] > min_thresh) & (r[:, 0] < thresh) for r in rs_blocks]
+        mask_t = [(t[:, 0] > min_thresh) & (t[:, 0] < thresh) for t in ts_blocks]
     else:
-        mask_r = [np.abs(r[:, 0]) < thresh for r in rs_blocks]
-        mask_t = [np.abs(t[:, 0]) < thresh for t in ts_blocks]
+        mask_r = [(r[:, 0] > min_thresh) & (r[:, 0] < thresh) for r in rs_blocks]
+        mask_t = [(t[:, 0] > min_thresh) & (t[:, 0] < thresh) for t in ts_blocks]
+    diff_blocks = [
+        np.stack([
+            x[:, 0] - y[:, 0],
+            x[:, 1]
+        ], axis=-1)
+        for x, y in zip(rs_blocks, ts_blocks)
+    ]
+    mask_diff = [np.abs(t[:, 0]) < thresh for t in diff_blocks]
+
+    if mean_function is None:
+        mean_function = np.average
     rs_means2 = [
-        np.average(r[m][:, 0], weights=r[m][:, 1])
+        mean_function(r[m][:, 0], weights=r[m][:, 1])
         for r,m in zip(rs_blocks, mask_r)
     ]
     ts_means2 = [
-        np.average(r[m][:, 0], weights=r[m][:, 1])
+        mean_function(r[m][:, 0], weights=r[m][:, 1])
         for r, m in zip(ts_blocks, mask_t)
     ]
-    return np.array(rs_means2), np.array(ts_means2)
+    dif_means2 = [
+        mean_function(r[m][:, 0], weights=r[m][:, 1])
+        for r, m in zip(diff_blocks, mask_diff)
+    ]
+    if nput.is_numeric(rs_means2[0]):
+        return np.array(rs_means2), np.array(ts_means2), np.array(dif_means2)
+    else:
+        return np.concatenate(rs_means2), np.concatenate(ts_means2), np.concatenate(dif_means2)
 
 def plot_compliance_means(
         means, rs_means2, ts_means2,
@@ -1910,19 +2094,42 @@ def plot_compliance_means(
         )
     return figure
 
-def get_compliance_data(d2_reg, compliance_data, distance_units="Angstroms", force_units=("PicoJoules", "Meters"),
-                        thresh=0.15
-                        ):
+def get_compliance_data(d2_reg, compliance_data,
+                        distance_units="Angstroms",
+                        force_units=("PicoJoules", "Meters"),
+                        mean_function=None,
+                        mode='aggregate',
+                        use_abs=True,
+                        min_thresh=0.0,
+                        thresh=0.15):
     wah = get_dienophile_groups(d2_reg)
-    means, rs_groups, ts_groups = get_compliance_groups(wah[2], compliance_data)
+    if mode == 'aggregate':
+        dg = wah[2]
+    elif mode == 'system':
+        dg = {}
+        for k, v in wah[2].items():
+            if len(v) > 0:
+                dg.update(v.group_by_props('m_path'))
+    else:
+        dg = {}
+        for k,v in wah[2].items():
+            if len(v) > 0:
+                dg.update(v.group_by_props('d_path'))
+    means, rs_groups, ts_groups = get_compliance_groups(
+        dg,
+        compliance_data
+    )
 
     conv = UnitsData.convert("BohrRadius", distance_units) / (
         UnitsData.convert("Hartrees", force_units[0]) /
         UnitsData.convert("BohrRadius", force_units[1])
     )
+    min_thresh = min_thresh / conv
     thresh = thresh / conv
-    wop = get_compliance_means(rs_groups, ts_groups, thresh=thresh)
-    return means, wop[0] * conv, wop[1] * conv
+    wop = get_compliance_means(rs_groups, ts_groups,
+                               min_thresh=min_thresh,
+                               thresh=thresh, mean_function=mean_function, use_abs=use_abs)
+    return means, wop[0] * conv, wop[1] * conv, wop[2] * conv
 
 def get_compliance_fit(compliances, barriers, include_intercept=True):
     if include_intercept:
@@ -1945,11 +2152,16 @@ def get_compliance_fit(compliances, barriers, include_intercept=True):
     residuals = residual_func(optimized_params, compliances, barriers)
 
     ss_res = np.sum(residuals ** 2)
-    ss_tot = np.sum((barriers - np.mean(barriers)) ** 2)
+    if include_intercept:
+        ss_tot = np.sum((barriers - np.mean(barriers)) ** 2)
+    else:
+        ss_tot = np.sum((barriers) ** 2)
     r_squared = 1 - (ss_res / ss_tot)
+    rmse = np.sqrt(np.mean(residuals))
+    mae = np.average(np.abs(residuals))
 
     model = functools.partial(model_func, *optimized_params)
-    return optimized_params, model, r_squared
+    return optimized_params, model, (mae, rmse, r_squared)
 
 # just for cyclopd
 def get_pointing_vector(mol):
@@ -2029,34 +2241,63 @@ def format_all_stereo_tables(d2_groups, join="\n"):
         )
 
 def plot_stereo_barrier_data(sd, key, solvo_key='Min Barrier Solvo',
-                            solvo_exclude=.2,
-                            mech_exclude=.5,
-                            draw_mask=True,
-                            draw_panels=True,
-                            marker=None,
-                            **opts):
+                             solvo_exclude=.2,
+                             mech_exclude=.5,
+                             mask_excludes=None,
+                             draw_mask=True,
+                             draw_panels=True,
+                             base_color=None,
+                             panel_color=None,
+                             panel_order='behind',
+                             panel_border_style=None,
+                             marker=None,
+                             maskmarker=None,
+                             **opts):
     diffl = lambda x: x[0] - x[1]
     diff_solv = np.array([diffl(d[solvo_key]) for d in sd])
     diff_mech = np.array([diffl(d[key]) for d in sd])
 
+    s_M = np.max(np.abs(diff_solv))
+    d_M = np.max(np.abs(diff_mech))
+
+    if mask_excludes is not None:
+        mask_solvo, mask_mech = mask_excludes
+        mask = ~(
+                (diff_mech > mask_mech) & (diff_solv < -mask_solvo) |
+                (diff_mech < -mask_mech) & (diff_solv > mask_solvo)
+        )
+    else:
+        mask = np.full(len(diff_solv), True)
+
     figure = plt.ScatterPlot(
-        diff_solv,
+        diff_solv[mask],
         # [diffl(d['Min Barrier Force']) for d in sd],
-        diff_mech,
+        diff_mech[mask],
         **(
                 dict(
-                    plot_range=[[-2.05, 2.05], [-7.7, 7.7]],
+                    plot_range=[[-s_M * 1.05, s_M * 1.05], [-d_M * 1.05, d_M * 1.05]],
                     # color='white',
-                    ticks=[[-2, -1, 0, 1, 2], [-4, 0, 4]],
+                    # ticks=[[-2, -1, 0, 1, 2], [-4, 0, 4]],
                     # zorder=1000,
                     image_size=[440, 300],
                     marker=marker,
+                    style_list={'color':COLOR_PALETTE},
                     axes_labels=[
-                        r'$\Delta \Delta E_a^{\text{solv.}}$ (kcal mol$^{-1}$)',
-                        r'$\Delta \Delta E_a^{\text{mech.}}$ (kcal mol$^{-1}$)'
+                        # r'$\Delta \Delta \Delta E^{\ddagger}_{\vec{F}=0}$ (kcal mol$^{-1}$)',
+                        # r'$\Delta E^{\ddagger}_{\vec{F}=0,\text{endo}} - \Delta E^{\ddagger}_{\vec{F}=0,\text{exo}}$ (kcal mol$^{-1}$)',
+                        # r'$\Delta \Delta E^{\ddagger}_{\vec{F}=0} [\text{endo} - \text{exo}]$ (kcal mol$^{-1}$)',
+                        # r'$\Delta E^{\ddagger}_{\text{endo}} - \Delta E^{\ddagger}_{\text{exo}} \ \left[\vec{F}=0\right]$ (kcal mol$^{-1}$)',
+                        r'$\Delta \Delta E^{\ddagger}_{\text{endo} - \text{exo}} \ \left[\vec{F}=0\right]$ (kcal mol$^{-1}$)',
+                        # r'$\Delta E^{\ddagger}_{0,\text{endo}} - \Delta E^{\ddagger}_{0,\text{exo}}$ (kcal mol$^{-1}$)',
+                        # r'$\Delta E^{\ddagger}(\vec{F}=0)_{\text{endo}} - \Delta E^{\ddagger}(\vec{F}=0)_{\text{exo}}$ (kcal mol$^{-1}$)',
+                        # r'$\Delta E^{\ddagger}(\vec{F}=0)_{\text{endo}} - \Delta E^{\ddagger}(\vec{F}=0)_{\text{exo}}$ (kcal mol$^{-1}$)',
+                        # r'$\Delta E^{\ddagger}_{\vec{F},\text{endo}} - \Delta E^{\ddagger}_{\vec{F},\text{exo}}$ (kcal mol$^{-1}$)',
+                        # r'$\Delta E^{\ddagger}_{\text{mech.},\text{endo}} - \Delta E^{\ddagger}_{\text{mech.},\text{exo}}$ (kcal mol$^{-1}$)',
+                        # r'$\Delta \Delta E^{\ddagger}_\text{mech.}$ (kcal mol$^{-1}$)'
+                        r'$\Delta \Delta E^{\ddagger}_{\text{endo} - \text{exo}} \ \left[\vec{F}=\vec{F}_\text{ext}\right]$ (kcal mol$^{-1}$)',
                     ]
                 ) | opts
-        )
+        ),
     )
 
     (x, X), (y, Y) = figure.plot_range
@@ -2097,6 +2338,27 @@ def plot_stereo_barrier_data(sd, key, solvo_key='Min Barrier Solvo',
     #     color='white'
     # )
     if draw_panels:
+        if base_color is not None:
+            plt.Rectangle(
+                [
+                    [x, mech_exclude],
+                    [-solvo_exclude, Y]
+                ],
+                color=base_color,
+                zorder=-1000 if panel_order == 'behind' else 1000
+            ).plot(figure)
+
+            plt.Rectangle(
+                [
+                    [solvo_exclude, y],
+                    [X, -mech_exclude]
+                ],
+                color=base_color,
+                zorder=-1000 if panel_order == 'behind' else 1000
+            ).plot(figure)
+
+        if panel_color is None:
+            panel_color = plt.prep_color('#EEEEEE', alpha=.5)
         plt.Polygon(
             [
                 [x, y], [x, mech_exclude],
@@ -2107,28 +2369,54 @@ def plot_stereo_barrier_data(sd, key, solvo_key='Min Barrier Solvo',
                 [solvo_exclude, -mech_exclude],
                 [solvo_exclude, y],
             ],
-            color=plt.prep_color('#EEEEEE', alpha=.5)
+            color=panel_color,
+            zorder=-1000 if panel_order == 'behind' else 1000
         ).plot(figure)
 
-        plt.Rectangle(
+        if panel_border_style is None:
+            panel_border_style = {'linestyle':'dashed',
+                                  'color':plt.prep_color('#0000FF', saturate=-.3)}
+            # edgecolor = plt.prep_color('#0000FF', saturate=-.3),
+            # facecolor = 'none'
+        for pts in [
             [
-                [x, mech_exclude],
-                [-solvo_exclude, Y]
+                [x, -solvo_exclude],
+                [mech_exclude, mech_exclude]
             ],
-            edgecolor=plt.prep_color('#0000FF', saturate=-.3),
-            facecolor='none'
-        ).plot(figure)
+            [
+                [-solvo_exclude, -solvo_exclude],
+                [mech_exclude, Y]
+            ],
+            [
+                [solvo_exclude, solvo_exclude],
+                [y, -mech_exclude],
+            ],
+            [
+                [solvo_exclude, X],
+                [-mech_exclude, -mech_exclude],
+            ]
+        ]:
+            plt.Plot(
+                *pts,
+                figure=figure,
+                **panel_border_style
+            )
 
-        plt.Rectangle(
-            [
-                [solvo_exclude, y],
-                [X, -mech_exclude]
-            ],
-            edgecolor=plt.prep_color('#0000FF', saturate=-.3),
-            facecolor='none'
-        ).plot(figure)
+        #
+        # plt.Rectangle(
+        #     [
+        #         [solvo_exclude, y],
+        #         [X, -mech_exclude]
+        #     ],
+        #     edgecolor=plt.prep_color('#0000FF', saturate=-.3),
+        #     facecolor='none'
+        # ).plot(figure)
 
     if draw_mask:
+        if maskmarker is None:
+            maskmarker = marker
+        if mask_excludes is not None:
+            solvo_exclude, mech_exclude = mask_excludes
         mask = (
                 (diff_mech > mech_exclude) & (diff_solv < -solvo_exclude) |
                 (diff_mech < -mech_exclude) & (diff_solv > solvo_exclude)
@@ -2138,7 +2426,7 @@ def plot_stereo_barrier_data(sd, key, solvo_key='Min Barrier Solvo',
             # [diffl(d['Min Barrier Force']) for d in sd],
             diff_mech[mask],
             figure=figure,
-            marker=marker
+            marker=maskmarker
         )
 
     # plt.FilledPlot(
@@ -2172,3 +2460,299 @@ def plot_stereo_barrier_data(sd, key, solvo_key='Min Barrier Solvo',
     # )
     # figure.savefig('figs/stereodiffs.svg')
     return figure
+
+def convex_polygon(points):
+    """Return the convex hull vertices in counterclockwise order."""
+    points = sorted(set(points))
+
+    if len(points) <= 1:
+        return points
+
+    def cross(o, a, b):
+        return (
+            (a[0] - o[0]) * (b[1] - o[1])
+            - (a[1] - o[1]) * (b[0] - o[0])
+        )
+
+    lower = []
+    for point in points:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], point) <= 0:
+            lower.pop()
+        lower.append(point)
+
+    upper = []
+    for point in reversed(points):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], point) <= 0:
+            upper.pop()
+        upper.append(point)
+
+    return lower[:-1] + upper[:-1]
+
+def plot_compliance_fit(samples, fit_max, which=1, include_intercept=False, figure=None,
+                        plot_fit=True,
+                        model_bounds=None,
+                        return_fit=False,
+                        text_anchor=(.5, .1),
+                        text_background=None,
+                        **opts
+                        ):
+    w = which
+    if isinstance(samples, dict):
+        labels = list(samples.keys())
+        samples = list(samples.values())
+    else:
+        labels = [None] * len(samples)
+    barriers = np.concatenate([cc[0][1] for cc in samples])
+    compliances = np.concatenate([cc[w] for cc in samples])
+    mask = (compliances > 0) & (compliances < fit_max)  # & (barriers > -4)
+    params, model, fit = get_compliance_fit(compliances[mask], barriers[mask], include_intercept=include_intercept)
+    (mae, rmse, r2) = fit
+
+
+    fig = figure
+    plot_legend = any(x is not None for x in labels)
+    first_opts = dict(
+        plot_legend=plot_legend,
+        legend_style={
+            'frameon': False,
+            'fontsize': 12,
+            'ncol': 3,
+            'loc': 'upper left',
+            'bbox_to_anchor': [-.02, 1.115]
+        },
+        axes_labels=[
+            r'Mean Absolute Compliance ($\mathrm{\AA} / pN$)',
+            r"$\Delta \Delta E^{\ddagger} \left[\vec{F}=\vec{F}_\text{ext}\right]$ (kcal mol$^{-1}$)"
+        ]
+    )
+    for i,(s,l) in enumerate(zip(samples, labels)):
+        f = plot_compliance_means(s[0], s[w], None,
+                                    ts_styles=None,
+                                    label=l,
+                                    figure=fig,
+                                    **((first_opts if i == 0 else {}) | opts)
+                                    )
+        if fig is None:
+            fig = f
+
+
+    def fit_bounds(fig, slope, cutoff=None, min_val=None, max_val=None,
+                   min_cutoff=None
+                   ):
+        return np.array([
+            max(
+                np.min(compliances) if min_cutoff is None else min_cutoff,
+                fig.plot_range[0][0],
+                (np.max(barriers) if min_val is None else min_val) / slope,
+                fig.plot_range[1][1] / slope
+            ),
+            min(
+                np.max(compliances) if cutoff is None else cutoff,
+                fig.plot_range[0][1],
+                (np.min(barriers) if max_val is None else max_val) / slope,
+                fig.plot_range[1][0] / slope
+            )
+        ])
+
+    def model_scaling(x, mag=100):
+        return -(
+                        mag * UnitsData.convert("PicoJoules", "Hartrees") /
+                        UnitsData.convert("Meters", "BohrRadius")
+                ) ** 2 * (
+                x * UnitsData.convert("Angstroms", "BohrRadius")
+                / (UnitsData.convert("PicoJoules", "Hartrees") / UnitsData.convert("Meters", "BohrRadius"))
+        ) * UnitsData.convert("Hartrees", "Kilocalories/Mole")
+
+    def model_mag(slope, mag=100):
+        conv = (
+                       UnitsData.convert("Angstroms", "BohrRadius")
+                       / (UnitsData.convert("PicoJoules", "Hartrees") / UnitsData.convert("Meters", "BohrRadius"))
+               ) * UnitsData.convert("Hartrees", "Kilocalories/Mole")
+        s = slope / conv
+        return np.sqrt(-s) * UnitsData.convert("Hartrees", "PicoJoules") / UnitsData.convert("BohrRadius", "Meters")
+
+    if plot_fit:
+
+        rr = fit_bounds(fig, params[0])
+        plt.Plot(rr, model(rr),
+                 figure=fig,
+                 linestyle='dashed',
+                 color='gray',
+                 )
+
+        eff_force = model_mag(params[0])
+        x_min, x_max = fig.plot_range[0]
+        x_r = x_max - x_min
+        y_min, y_max = fig.plot_range[1]
+        y_r = y_max - y_min
+        if text_background is not None:
+            x0 = x_min + x_r * (text_anchor[0] - .02)
+            x1 = x0 + x_r * .4
+
+            y0 = y_min + y_r * (text_anchor[1] - .07)
+            y1 = y0 + y_r * .3
+
+            eb = text_background
+            if eb.startswith("#"):
+                eb = eb[:6]
+
+            plt.Rectangle(
+                [
+                    [x0, y0],
+                    [x1, y1]
+                ],
+                color=text_background,
+                edgecolor=plt.prep_color(eb, lighten=-.2, modification_space='hsl'),
+                zorder=1000
+            ).plot(fig)
+
+        plt.Text(fr'$F_\text{{eff}}$ = {eff_force:.0f} pN',
+                 [(x_min + (text_anchor[0] + .043) * x_r, y_min + y_r * (text_anchor[1] + .1))],
+                 font_size=13,
+                zorder=1001
+                 ).plot(fig)
+        plt.Text([fr'RMSE = {rmse:.3f} $\dfrac{{\text{{kcal}}}}{{\text{{mol}}}}$'],
+                 [(x_min + (text_anchor[0]) * x_r, y_min + y_r * text_anchor[1])],
+                 font_size=13,
+                zorder=1001
+                 ).plot(fig)
+
+    def model_line(fig, mag, cutoff=None, return_bounds=False, **sty):
+        rr = fit_bounds(fig, model_scaling(1, mag),
+                        min_val=-.3,
+                        min_cutoff=0,
+                        max_val=-8,
+                        cutoff=cutoff)
+        yy = model_scaling(rr, mag)
+        plt.Plot(
+            rr,
+            yy,
+            **(
+                    dict(
+                        linestyle='dotted', color='red',
+                        figure=fig,
+                        adjust_limits=False
+                    ) | sty)
+        )
+        if return_bounds:
+            return list(zip(rr, yy))
+
+    fig.axes.set_autoscale_on(False)
+
+    if model_bounds is not None:
+        bpoints = []#(0, 0)]
+        for mag in model_bounds:
+            if not nput.is_numeric(mag):
+                mag, cutoff = mag
+                pts = model_line(fig, mag, cutoff, return_bounds=True)
+            else:
+                pts = model_line(fig, mag, return_bounds=True)
+            bpoints.extend(pts)
+            plt.Polygon(
+                convex_polygon(bpoints),
+                color='#eee',
+                zorder=-1000,
+                adjust_limits=False
+            ).plot(fig)
+            # model_line(fig, 300)
+
+    # plt.Text([fr'$\rho^{2}$ = {r2:.3f}'], [(.0205 - .005, -1.7)],
+    #         font_size = 13
+    #         ).plot(fig)
+    # fig.savefig('figs/compliance_treatment_comp.svg')
+    if return_fit:
+        return fig, fit
+    else:
+        return fig
+
+def force_conv(distance_units="Angstroms", force_units="PicoNewtons"):
+    if isinstance(force_units, str):
+        force_units = force_units.replace("Newtons", "newtons")
+        force_units = force_units.replace("newtons", "Joules/Meters")
+        force_units = force_units.split("/")
+    return UnitsData.convert("BohrRadius", distance_units) / (
+            UnitsData.convert("Hartrees", force_units[0]) /
+            UnitsData.convert("BohrRadius", force_units[1])
+    )
+
+def plot_compliance_data_distributions(tt, mean_cutoff=.2, plot_threshold=0.02, ts_styles=None,
+                                       means_styles=None,
+                                       **styles):
+    # tt = utils.read_tree('product_library_cyclop_b97_compliances_normalized_cov.npz')
+    conv = force_conv()
+    rrr = np.abs(np.concatenate([v[0] for v in tt.values()])) * conv
+    tsr = np.abs(np.concatenate([v[1] for v in tt.values()])) * conv
+    thresh = mean_cutoff / conv
+    all_rs_means = np.array([np.mean(np.abs(r)[np.abs(r) < thresh]) for r, t in tt.values()]) * conv
+    all_ts_means = np.array([np.mean(np.abs(t)[np.abs(t) < thresh]) for r, t in tt.values()]) * conv
+    if ts_styles is None:
+        ts_styles = {}
+    ts_styles = dict(color=plt.prep_color(palette='default', index=1, alpha=.5)) | ts_styles
+
+    styles = dict(
+        plot_legend=True,
+        legend_style={
+            'frameon': False,
+            'fontsize': 13,
+            'loc': 'upper right',
+            # 'bbox_to_anchor':(-.025, 1.04)
+        }
+
+    )
+
+    f = plt.HistogramPlot(
+        rrr[rrr < plot_threshold],
+        **(dict(
+            bins=250,
+            label='Reactant Complex',
+            axes_labels=[r'Mean Absolute Compliance ($\mathrm{\AA} / pN$)', r'N$_\text{occurence}$']
+        ) | styles)
+    )
+    plt.HistogramPlot(
+        tsr[tsr < plot_threshold],
+        figure=f,
+        **(dict(bins=250, label='Transition State') | styles | ts_styles)
+    )
+
+    if means_styles is None:
+        means_styles = {}
+    styles = styles | means_styles
+    f2 = plt.HistogramPlot(
+        all_rs_means[all_rs_means < plot_threshold],
+        **(dict(
+            bins=150,
+            axes_labels=[r'Mean Absolute Compliance ($\mathrm{\AA} / pN$)', r'N$_\text{occurence}$'],
+            # plot_range=[[-.001, .02], None],
+            ticks=[None, []],
+            padding=[[65, 0], [50, 25]],
+            image_size=[440, 250],
+            label='Reactant Complex'
+        ) | styles)
+    )
+    plt.HistogramPlot(
+        all_ts_means[all_ts_means < plot_threshold],
+        figure=f2,
+        **(dict(bins=150, label='Transition State') | styles | ts_styles)
+    )
+    return f, f2
+
+def get_aggregate_compliances(datasets,
+                              compliance_data,
+                              **mean_options
+                              ):
+
+    if isinstance(datasets, dict):
+        labels = list(datasets.keys())
+        datasets = list(datasets.values())
+    else:
+        labels = None
+
+    samples = [
+        get_compliance_data(d2_reg, compliance_data, **mean_options)
+        for d2_reg in datasets
+        ]
+
+    if labels is not None:
+        return dict(zip(labels, samples))
+    else:
+        return samples
