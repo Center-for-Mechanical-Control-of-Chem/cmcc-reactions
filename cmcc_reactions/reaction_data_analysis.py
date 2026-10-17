@@ -1654,6 +1654,108 @@ def format_group_table(labs, dists, return_formatter=False,
         return formatter.format(format_data)
     else:
         return formatter, format_data
+
+def run_group_means(datasets, *, filters=None, merges=None, table_datasets=None,
+                    fg_mapping=None, sort_key=None, **formatter_opts):
+    """Format group means for named datasets and optional pooled dataset groups.
+
+    ``datasets`` maps column names to datasets accepted by get_dienophile_groups.
+    ``merges`` maps a table name to the dataset names to pool. ``table_datasets``
+    selects which datasets appear in the per-dataset table (all by default).
+    ``fg_mapping`` changes displayed functional-group labels; ``sort_key``
+    receives each original (diene, dienophile) group key. Returns a dictionary
+    with ``by_dataset`` and ``merged`` formatted tables.
+
+    The default filters retain the previous delta and force cutoffs. Pass an
+    empty list to use every observation. Counts and distinct d_path values are
+    computed after filtering, for the same observations used for the means.
+    """
+    datasets = dict(datasets)
+    if not datasets:
+        raise ValueError('datasets must contain at least one named dataset')
+    if filters is None:
+        filters = [
+            lambda d: d['delta'] > -20,
+            lambda d: np.abs(d['force_magnitudes']) > 199
+        ]
+    if callable(filters):
+        filters = [filters]
+    merges = {} if merges is None else {name: list(names) for name, names in merges.items()}
+    fg_mapping = {} if fg_mapping is None else dict(fg_mapping)
+    table_datasets = list(datasets) if table_datasets is None else list(table_datasets)
+    for names in [table_datasets, *merges.values()]:
+        unknown = set(names) - datasets.keys()
+        if unknown:
+            raise KeyError(f'unknown datasets: {sorted(unknown)}')
+
+    summaries = {}
+    for name, dataset in datasets.items():
+        grouped = get_dienophile_groups(dataset)[2]
+        rows = {}
+        for key, group in grouped.items():
+            filtered = group if len(filters) == 0 else group[filters]
+            if len(filtered) == 0:
+                continue
+            values = filtered.deltas * eh2kcal
+            paths = set(filtered.group_by_props('d_path'))
+            rows[key] = (np.mean(values), np.std(values), len(values), paths)
+        summaries[name] = rows
+
+    def display_key(key):
+        parts = []
+        for part in key:
+            for original, label in fg_mapping.items():
+                part = part.replace(original, label)
+            parts.append(part.replace(' ', '+'))
+        return tuple(parts)
+
+    def ordered_keys(names):
+        keys = {key for name in names for key in summaries[name]}
+        return sorted(keys, key=sort_key if sort_key is not None else display_key)
+
+    def table_row(row):
+        return ['-'] * 4 if row is None else [row[0], row[1], str(row[2]), str(len(row[3]))]
+
+    table_options = dict(column_join=' & ', row_join=r'\\' + '\n', separator=' ') | formatter_opts
+    columns = {0: 'Mean', 1: 'Std', 2: 'Counts', 3: 'Conformers'}
+    keys = ordered_keys(table_datasets)
+    by_dataset = format_group_table(
+        [display_key(key) for key in keys],
+        {
+            name: [table_row(summaries[name].get(key)) for key in keys]
+            for name in table_datasets
+        },
+        take_elems=columns,
+        **table_options
+    )
+
+    def pool_rows(rows):
+        counts = np.array([row[2] for row in rows])
+        means = np.array([row[0] for row in rows])
+        stds = np.array([row[1] for row in rows])
+        total = np.sum(counts)
+        mean = np.sum(counts * means) / total
+        # np.std above uses population variance, so pool with n rather than n - 1.
+        variance = np.sum(counts * (stds ** 2 + (means - mean) ** 2)) / total
+        paths = set().union(*(row[3] for row in rows))
+        return mean, np.sqrt(variance), int(total), paths
+
+    merged_tables = {}
+    for label, names in merges.items():
+        keys = ordered_keys(names)
+        merged_rows = [
+            pool_rows([summaries[name][key] for name in names if key in summaries[name]])
+            for key in keys
+        ]
+        merged_tables[label] = format_group_table(
+            [display_key(key) for key in keys],
+            [table_row(row) for row in merged_rows],
+            take_elems=columns,
+            **table_options
+        )
+    return {'by_dataset': by_dataset, 'merged': merged_tables}
+
+
 def plot_group_means(labs, dist):
     return plt.ScatterPlot(*np.array(dist).T,
                            axes_labels=[r'$\Delta\Delta E_a$ (kcal mol$^{-1}$)', ' Standard Deviation'])
@@ -1713,6 +1815,7 @@ def get_freqs(mol):
     return mol.get_normal_modes().freqs * UnitsData.hartrees_to_wavenumbers
 def get_compliances(mol,
                     return_matrix=False,
+                    return_singular_values=False,
                     return_mol=False,
                     distance_order=False,
                     include_covalent_data=False,
@@ -1822,6 +1925,8 @@ def get_compliances(mol,
         inv_H = nput.frac_powh(H, -1, nonzero_cutoff=nonzero_cutoff)
     if return_matrix:
         compliances = inv_H
+    elif return_singular_values:
+        compliances = np.linalg.svd(inv_H)[1]
     else:
         compliances = np.diag(inv_H)
 
@@ -2287,14 +2392,14 @@ def plot_stereo_barrier_data(sd, key, solvo_key='Min Barrier Solvo',
                         # r'$\Delta E^{\ddagger}_{\vec{F}=0,\text{endo}} - \Delta E^{\ddagger}_{\vec{F}=0,\text{exo}}$ (kcal mol$^{-1}$)',
                         # r'$\Delta \Delta E^{\ddagger}_{\vec{F}=0} [\text{endo} - \text{exo}]$ (kcal mol$^{-1}$)',
                         # r'$\Delta E^{\ddagger}_{\text{endo}} - \Delta E^{\ddagger}_{\text{exo}} \ \left[\vec{F}=0\right]$ (kcal mol$^{-1}$)',
-                        r'$\Delta \Delta E^{\ddagger}_{\text{endo} - \text{exo}} \ \left[\vec{F}=0\right]$ (kcal mol$^{-1}$)',
+                        r'$\Delta \Delta E^{\ddagger}_{\text{R/R} - \text{R/S}} \ \left[\vec{F}=0\right]$ (kcal mol$^{-1}$)',
                         # r'$\Delta E^{\ddagger}_{0,\text{endo}} - \Delta E^{\ddagger}_{0,\text{exo}}$ (kcal mol$^{-1}$)',
                         # r'$\Delta E^{\ddagger}(\vec{F}=0)_{\text{endo}} - \Delta E^{\ddagger}(\vec{F}=0)_{\text{exo}}$ (kcal mol$^{-1}$)',
                         # r'$\Delta E^{\ddagger}(\vec{F}=0)_{\text{endo}} - \Delta E^{\ddagger}(\vec{F}=0)_{\text{exo}}$ (kcal mol$^{-1}$)',
                         # r'$\Delta E^{\ddagger}_{\vec{F},\text{endo}} - \Delta E^{\ddagger}_{\vec{F},\text{exo}}$ (kcal mol$^{-1}$)',
                         # r'$\Delta E^{\ddagger}_{\text{mech.},\text{endo}} - \Delta E^{\ddagger}_{\text{mech.},\text{exo}}$ (kcal mol$^{-1}$)',
                         # r'$\Delta \Delta E^{\ddagger}_\text{mech.}$ (kcal mol$^{-1}$)'
-                        r'$\Delta \Delta E^{\ddagger}_{\text{endo} - \text{exo}} \ \left[\vec{F}=\vec{F}_\text{ext}\right]$ (kcal mol$^{-1}$)',
+                        r'$\Delta \Delta E^{\ddagger}_{\text{R/R} - \text{R/S}} \ \left[\vec{F}=\vec{F}_\text{ext}\right]$ (kcal mol$^{-1}$)',
                     ]
                 ) | opts
         ),
@@ -2676,6 +2781,7 @@ def force_conv(distance_units="Angstroms", force_units="PicoNewtons"):
     )
 
 def plot_compliance_data_distributions(tt, mean_cutoff=.2, plot_threshold=0.02, ts_styles=None,
+                                       mean_function=None,
                                        means_styles=None,
                                        **styles):
     # tt = utils.read_tree('product_library_cyclop_b97_compliances_normalized_cov.npz')
@@ -2683,8 +2789,10 @@ def plot_compliance_data_distributions(tt, mean_cutoff=.2, plot_threshold=0.02, 
     rrr = np.abs(np.concatenate([v[0] for v in tt.values()])) * conv
     tsr = np.abs(np.concatenate([v[1] for v in tt.values()])) * conv
     thresh = mean_cutoff / conv
-    all_rs_means = np.array([np.mean(np.abs(r)[np.abs(r) < thresh]) for r, t in tt.values()]) * conv
-    all_ts_means = np.array([np.mean(np.abs(t)[np.abs(t) < thresh]) for r, t in tt.values()]) * conv
+    if mean_function is None:
+        mean_function = np.mean
+    all_rs_means = np.array([mean_function(np.abs(r)[np.abs(r) < thresh]) for r, t in tt.values()]) * conv
+    all_ts_means = np.array([mean_function(np.abs(t)[np.abs(t) < thresh]) for r, t in tt.values()]) * conv
     if ts_styles is None:
         ts_styles = {}
     ts_styles = dict(color=plt.prep_color(palette='default', index=1, alpha=.5)) | ts_styles

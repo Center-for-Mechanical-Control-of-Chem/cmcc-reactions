@@ -646,6 +646,8 @@ def plot_reaction_profile(
         reactant_idx=None,
         mark_critical_points=True,
         critical_point_style=None,
+        energy_label="E (kcal mol$^{-1}$)",
+        initial_energy_unit="Hartrees",
         baseline=None,
         hessians=None,
         **opts):
@@ -663,14 +665,14 @@ def plot_reaction_profile(
     x1 = distance_metric(coordinates, bonds) * UnitsData.convert("BohrRadius", "Angstroms")
     if baseline is None:
         baseline = energies[r]
-    e = (energies - baseline) * UnitsData.convert("Hartrees", "Kilocalories/Mole")
+    e = (energies - baseline) * UnitsData.convert(initial_energy_unit, "Kilocalories/Mole")
     figure = plt.Plot(
         x1,
         e,
         **(dict(
             axes_labels=[
                 metric_label + r" ($\AA$)",
-                "E (kcal mol$^{-1}$)"
+                energy_label
             ]
         ) | opts)
     )
