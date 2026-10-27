@@ -1,0 +1,25 @@
+# Author names and affiliations follow the associated manuscript.
+# Version follows setup.py. Add the archive DOI and release date when available.
+cff-version: "1.2.0"
+message: "If you use cmcc-reactions in your research, please cite the corresponding archived software release using this metadata."
+type: "software"
+title: "cmcc-reactions: Tools for working with mechanochemically activated reactions"
+abstract: "Tools for working with mechanochemically activated reactions, developed by the Center for the Mechanical Control of Chemistry."
+version: "1.0.1"
+authors:
+  - family-names: "Boyer"
+    given-names: "Mark A."
+    affiliation: "Department of Chemistry, Texas A & M University, College Station, Texas, United States of America"
+  - family-names: "Kwok"
+    given-names: "Ryan"
+    affiliation: "PhD Program in Chemistry, The Graduate Center, The City University of New York; Department of Chemistry, Hunter College, The City University of New York, New York, United States of America"
+  - family-names: "Hopper"
+    given-names: "Nicholas"
+    affiliation: "Department of Chemistry, Texas A & M University, College Station, Texas, United States of America"
+repository-code: "https://github.com/Center-for-Mechanical-Control-of-Chem/cmcc-reactions"
+url: "https://github.com/Center-for-Mechanical-Control-of-Chem/cmcc-reactions"
+keywords:
+  - "mechanochemistry"
+  - "chemical reactions"
+  - "mechanochemical reactivity"
+  - "force-modified reaction barriers"
