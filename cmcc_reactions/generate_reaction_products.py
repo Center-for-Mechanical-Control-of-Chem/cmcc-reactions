@@ -404,7 +404,7 @@ def _get_rmsd_groups(rmsd_blocks, group, rmsd_cutoff):
             if np.max(g_rmsds) > 2 * rmsd_cutoff:
                 # group needs to be split, so we lower the cutoff until this is satisfied
                 representatives.extend(
-                    _get_rmsd_groups(rmsd_block, g, rmsd_cutoff / 2)
+                    g[_get_rmsd_groups(rmsd_block, np.arange(len(g)), rmsd_cutoff / 2)]
                 )
             else:
                 split_groups.append(g)
@@ -417,7 +417,7 @@ def _get_rmsd_groups(rmsd_blocks, group, rmsd_cutoff):
     return [group[r] for r in representatives]
 
 def get_rmsd_pruned_structs(structs, rmsd_cutoff=.1):
-    if len(structs) == 1:
+    if len(structs) < 2:
         return structs
     mw_coords = np.array([
         s.coords * np.sqrt(s.masses / np.sum(s.masses))[:, np.newaxis]
@@ -426,7 +426,7 @@ def get_rmsd_pruned_structs(structs, rmsd_cutoff=.1):
     r, c = np.triu_indices(len(structs), k=1)
     diffs = mw_coords[r,] - mw_coords[c,]
     diffs = diffs.reshape((len(diffs), -1))
-    pair_rmsds = np.linalg.norm(diffs, axis=-1) / np.sqrt(len(diffs))
+    pair_rmsds = np.linalg.norm(diffs, axis=-1)
     rmsds = np.zeros((len(structs), len(structs)), dtype=float)
     rmsds[r, c] = pair_rmsds
     rmsds[c, r] = pair_rmsds
@@ -447,7 +447,7 @@ def canonical_smiles(smi, isomericSmiles=True, ignoreAtomMapNumbers=True, canoni
 def smiles_hash(canonical_smiles):
     return hashlib.md5(canonical_smiles.encode()).hexdigest()
 conf_gen_defaults = dict(
-    numConfs=100, maxAttempts=1000, pruneRmsThresh=0.1, useExpTorsionAnglePrefs=True,
+    numConfs=100, maxIterations=1000, pruneRmsThresh=0.1, useExpTorsionAnglePrefs=True,
     useBasicKnowledge=True, enforceChirality=True, numThreads=0
 )
 def _generate_products_and_optimize(smiles_iterator,
@@ -551,8 +551,8 @@ def _generate_products_and_optimize(smiles_iterator,
                     smiles_label = str(smiles_index)
             print("Processing SMILES: ", smiles, f"({smiles_label})")
 
-        conf_gen_options = conf_gen_defaults | conf_gen_options
-        actual_num_confs = conf_gen_options.pop('numConfs', conf_gen_defaults.pop('num_confs', num_structs))
+        conf_opts = conf_gen_defaults | conf_gen_options
+        actual_num_confs = conf_opts.pop('numConfs', num_structs)
         if not evaluate_energy:
             actual_num_confs = num_structs
 
@@ -563,15 +563,19 @@ def _generate_products_and_optimize(smiles_iterator,
             structs:list[Molecule] = Molecule.from_string(smiles, 'smi',
                                                           num_confs=actual_num_confs,
                                                           energy_evaluator=calc,
-                                                          conf_gen_options=conf_gen_options,
+                                                          confgen_opts=conf_opts,
                                                           spin=1
                                                           )
         except ValueError:
             continue
+        sampling_counts = {'requested': actual_num_confs, 'embedded': len(structs)}
+        if not structs:
+            continue
         ref = structs[0].get_embedded_molecule()
-        structs = [s.get_embedded_molecule(ref=ref) for s in structs]
+        structs = [s.get_embedded_molecule(ref=ref, proper_rotation=True) for s in structs]
         if rmsd_cutoff is not None:
             structs = get_rmsd_pruned_structs(structs, rmsd_cutoff=rmsd_cutoff)
+        sampling_counts['after_embedding_pruning'] = len(structs)
         if preoptimize:
             if optimizer_settings is None:
                 optimizer_settings = {}
@@ -579,6 +583,7 @@ def _generate_products_and_optimize(smiles_iterator,
             structs = [struct.optimize(**os2) for struct in structs]
             if rmsd_cutoff is not None:
                 structs = get_rmsd_pruned_structs(structs, rmsd_cutoff=rmsd_cutoff)
+        sampling_counts['after_optimization_pruning'] = len(structs)
         if evaluate_energy:
             engs = [m.calculate_energy() for m in structs]
         else:
@@ -648,7 +653,10 @@ def _generate_products_and_optimize(smiles_iterator,
                 {
                     'smiles': smiles,
                     'conf_ids': top_indices,
-                    'energies': engs
+                    'energies': engs,
+                    'sampling_counts': sampling_counts,
+                    'conf_gen_options': conf_opts,
+                    'rmsd_cutoff_bohr': rmsd_cutoff
                 }
             )
             if update_dir is not None:
@@ -691,7 +699,9 @@ def generate_products_and_optimize_from_iterator(
         verbose=False,
         filter=None,
         smiles_cache=None,
-        callback=None
+        callback=None,
+        rmsd_cutoff=.025,
+        preopt_iterations=50
 ):
     base_iterator = enumerate(base_iterator)
     if dev.str_is(smiles_hash_generator, 'inchi'):
@@ -714,7 +724,9 @@ def generate_products_and_optimize_from_iterator(
             verbose=verbose,
             filter=filter,
             callback=callback,
-            smiles_cache=smiles_cache
+            smiles_cache=smiles_cache,
+            rmsd_cutoff=rmsd_cutoff,
+            preopt_iterations=preopt_iterations
         )
     else:
         if parallelizer is True:
@@ -745,7 +757,9 @@ def generate_products_and_optimize_from_iterator(
                     verbose=verbose,
                     filter=filter,
                     callback=callback,
-                    smiles_cache=smiles_cache
+                    smiles_cache=smiles_cache,
+                    rmsd_cutoff=rmsd_cutoff,
+                    preopt_iterations=preopt_iterations
                 ),
                 batches
             ):

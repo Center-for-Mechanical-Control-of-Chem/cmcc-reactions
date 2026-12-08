@@ -476,6 +476,12 @@ def refine_trajectory(product_data: ReoptimizedTrajectoryData | TrajectoryData,
                                          climb=climb,
                                          **method_options)
         if fix_ts:
+            if profile_generator == 'pys-ts':
+                # Pysis' automatic TS guess may select a neighbouring image.
+                # Keep the optimized image and the pinned/exported TS identical.
+                if calc_options.get('image_guess') is None:
+                    calc_options['image_guess'] = inds.ts
+                inds = inds._replace(ts=range(len(traj))[calc_options['image_guess']])
             calc_options['fixed_images'] = [inds.ts]
         new_images = prof.generate(base_images=traj,
                                    optimizer_settings=optimizer_settings,
@@ -495,6 +501,10 @@ def refine_trajectory(product_data: ReoptimizedTrajectoryData | TrajectoryData,
                                              energy_evaluator=energy_evaluator,
                                              climb=climb,
                                              **method_options)
+            if fix_ts and ts_opt_generator == 'pys-ts':
+                if ts_opt_settings.get('image_guess') is None:
+                    ts_opt_settings['image_guess'] = subinds.ts
+                subinds = subinds._replace(ts=range(len(new_images))[ts_opt_settings['image_guess']])
             new_images2 = prof.generate(base_images=new_images,
                                        **ts_opt_settings)
 
@@ -520,7 +530,11 @@ def refine_trajectory(product_data: ReoptimizedTrajectoryData | TrajectoryData,
                 ) | post_opt_settings
 
                 if fix_ts:
-                    post_opt_settings['fixed_images'] = [inds.ts]
+                    if post_opt_generator == 'pys-ts':
+                        if post_opt_settings.get('image_guess') is None:
+                            post_opt_settings['image_guess'] = subinds.ts
+                        subinds = subinds._replace(ts=range(len(new_images))[post_opt_settings['image_guess']])
+                    post_opt_settings['fixed_images'] = [subinds.ts]
 
                 rxn = Reaction([new_images[subinds.react]], [new_images[subinds.prod]])
                 prof = rxn.get_profile_generator(post_opt_generator,

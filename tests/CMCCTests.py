@@ -1797,6 +1797,117 @@ H	-3.015828   -1.433443    1.079180''',
             - opt2.force_dirs
         )
 
+class PinnedTSRefinementTests(unittest.TestCase):
+    """The returned TS must be the image optimized and held during refinement."""
+
+    def refine(self, profile='neb', post='neb', ts_options=None, post_options=None,
+               fix_ts=True, **options):
+        from unittest import mock
+        from Psience.Molecools import Molecule
+        from Psience.Reactions import Reaction
+
+        base = np.array([[0., 0., 0.], [2.4, .1, 0.],
+                         [.3, 2.1, .4], [.2, .4, 2.3]])
+        coords = np.repeat(base[None], 5, axis=0)
+        coords[:, 0, 0] += np.arange(5) * .1
+        energies = np.array([0., 2., 5., 1., .5])
+        data = trajt.TrajectoryData(
+            atoms=['C'] * 4, coordinates=coords, energies=energies,
+            gradients=np.zeros((5, 12)), hessians=np.repeat(np.eye(12)[None], 5, axis=0),
+            rmsds=np.arange(5), ts_index=2, evaluator=None)
+        calls, optimized = [], []
+
+        def expansion(molecule, order=2, **kwargs):
+            index = int(round(float(molecule.coords[0, 0]) / .1))
+            return [energies[index], np.zeros(12), np.eye(12)]
+
+        def generator(reaction, kind, **kwargs):
+            class Profile:
+                def generate(self, *, base_images, **settings):
+                    calls.append((kind, dict(settings)))
+                    images = list(base_images)
+                    if kind == 'pys-ts':
+                        # Reproduce a backend that guesses the neighbour of the
+                        # path maximum unless the caller supplies image_guess.
+                        index = settings.get('image_guess')
+                        index = 1 if index is None else range(len(images))[index]
+                        xyz = np.array(images[index].coords)
+                        xyz[1, 1] += .3
+                        images[index] = images[index].modify(coords=xyz, meta={'optimized': True})
+                        optimized.append((index, xyz.copy()))
+                    else:
+                        # An incorrect post-refinement pin moves the actual TS.
+                        fixed = settings.get('fixed_images') or []
+                        for index in range(1, len(images) - 1):
+                            if index not in fixed:
+                                xyz = np.array(images[index].coords)
+                                xyz[2, 2] += .04
+                                images[index] = images[index].modify(coords=xyz)
+                    return images
+            return Profile()
+
+        with mock.patch.object(Molecule, 'calculate_energy', expansion), \
+             mock.patch.object(Reaction, 'get_profile_generator', generator):
+            result = trajt.refine_trajectory(
+                data, refine_endpoints=False, profile_generator=profile,
+                ts_opt_generator='pys-ts', ts_opt_settings=ts_options,
+                post_opt_generator=post, post_opt_settings=post_options,
+                fix_ts=fix_ts, logger=False, **options)
+        return result, calls, optimized
+
+    def assert_selected_geometry(self, result, optimized):
+        index, coords = optimized[-1]
+        self.assertEqual(result.final_ts_index, index)
+        np.testing.assert_allclose(result.final_trajectory[index], coords)
+
+    def test_default_pysis_target_is_the_pinned_path_TS(self):
+        result, calls, optimized = self.refine()
+        self.assert_selected_geometry(result, optimized)
+        self.assertEqual(result.final_ts_index, 2)
+        self.assertEqual(calls[-1][1]['fixed_images'], [2])
+
+    def test_explicit_TS_image_is_exported_and_held_after_refinement(self):
+        result, calls, optimized = self.refine(ts_options={'image_guess': 1})
+        self.assert_selected_geometry(result, optimized)
+        self.assertEqual(result.final_ts_index, 1)
+        self.assertEqual(calls[-1][1]['fixed_images'], [1])
+
+    def test_negative_explicit_image_index_keeps_python_index_semantics(self):
+        result, calls, optimized = self.refine(ts_options={'image_guess': -2})
+        self.assert_selected_geometry(result, optimized)
+        self.assertEqual(result.final_ts_index, 3)
+        self.assertEqual(calls[-1][1]['fixed_images'], [3])
+
+    def test_initial_pysis_stage_uses_the_pinned_TS_image(self):
+        result, calls, optimized = self.refine(profile='pys-ts')
+        self.assert_selected_geometry(result, optimized)
+        self.assertEqual([i for i, _ in optimized], [2, 2])
+
+    def test_explicit_initial_pysis_image_is_followed_by_later_stages(self):
+        result, calls, optimized = self.refine(profile='pys-ts', image_guess=1)
+        self.assert_selected_geometry(result, optimized)
+        self.assertEqual([i for i, _ in optimized], [1, 1])
+
+    def test_post_pysis_stage_uses_the_selected_TS_image(self):
+        result, calls, optimized = self.refine(post='pys-ts')
+        self.assert_selected_geometry(result, optimized)
+        self.assertEqual([i for i, _ in optimized], [2, 2])
+
+    def test_explicit_post_pysis_image_is_exported(self):
+        result, calls, optimized = self.refine(post='pys-ts', post_options={'image_guess': 1})
+        self.assert_selected_geometry(result, optimized)
+        self.assertEqual(result.final_ts_index, 1)
+
+    def test_unpinned_refinement_keeps_backend_automatic_image_selection(self):
+        result, calls, optimized = self.refine(profile='pys-ts', post='pys-ts', fix_ts=False)
+        self.assertTrue(all('image_guess' not in opts for kind, opts in calls if kind == 'pys-ts'))
+
+    def test_default_image_choice_does_not_mutate_caller_TS_options(self):
+        options = {}
+        result, calls, optimized = self.refine(ts_options=options)
+        self.assert_selected_geometry(result, optimized)
+        self.assertNotIn('image_guess', options)
+
 if __name__ == '__main__':
     os.chdir(root)
     unittest.main('tests.CMCCTests')

@@ -1106,7 +1106,7 @@ class ForceOptimizer:
             optimal_forces = {'force_coeffs':force_coeffs}
         self._optimal_forces = optimal_forces
         if random_forces is None and random_coeffs is not None:
-            random_forces = {'force_coeffs':random_forces}
+            random_forces = {'force_coeffs':random_coeffs}
         self._random_forces = random_forces
         self._inverse = inverse_forces
         self._internal_mols = None
@@ -1192,6 +1192,7 @@ class ForceOptimizer:
             return cls(
                 reactant, ts,
                 force_coeffs=force_data.force_coeffs,
+                random_coeffs=force_data.random_coeffs,
                 internals=force_data.internals,
                 use_mode_space=force_data.use_mode_space,
                 **opts
@@ -1826,6 +1827,16 @@ class ForceOptimizer:
                     ).show()
                 return d[mode] * magnitude
 
+        selected_atoms = None
+        if (remove_transrot and not callable(displacements)
+                and self.opts.get('remove_fragment_transrot', True)
+                and self.opts.get('remove_local_transrot', True)):
+            selected_atoms = self.opts.get('fragment_indices')
+            if nput.is_int(selected_atoms):
+                selected_atoms = self.rs.fragment_indices[selected_atoms]
+            if selected_atoms is not None:
+                selected_atoms = np.asanyarray(selected_atoms, dtype=int).reshape(-1)
+
         def force_modification(coords, base_grad):
             d = get_direction(self.ts, coords)
             if use_internals:
@@ -1834,7 +1845,7 @@ class ForceOptimizer:
                 rot = np.dot(d, dx).reshape(base_grad.shape)
             elif reembed_displacements:
                 coords = coords.reshape((-1,) + self.ts.coords.shape)
-                emb = self.ts.get_embedding_data(coords)
+                emb = self.ts.get_embedding_data(coords, proper_rotation=True)
                 ## test embedding conventions
                 # tf = (
                 #         emb.coord_data.axes
@@ -1842,29 +1853,40 @@ class ForceOptimizer:
                 #         @ np.moveaxis(emb.reference_data.axes, -1, -2)
                 # )
                 tf = (
-                        np.moveaxis(emb.coord_data.axes, -1, -2)
+                        emb.reference_data.axes
                         @ emb.rotations
-                        @ emb.reference_data.axes
+                        @ np.moveaxis(emb.coord_data.axes, -1, -2)
                 )
                 rot = d.reshape(self.ts.coords.shape)[np.newaxis] @ tf
             else:
                 rot = d.reshape(self.ts.coords.shape)[np.newaxis]
 
             if remove_transrot:
-                ## try removing tranrot in
+                coords = np.asanyarray(coords).reshape((-1,) + self.ts.coords.shape)
                 rot = rot.reshape(rot.shape[:-2] + (1, -1))
-                proj = nput.translation_rotation_projector(coords,
-                                                           self.ts.masses,
-                                                           mass_weighted=False,
-                                                           orthonormal=False)
-                # rot = rot @ proj
                 if preserve_norm:
                     norms = nput.vec_norms(rot)
-                rot = rot @ np.moveaxis(proj, -1, -2)
+                if selected_atoms is None:
+                    proj = nput.translation_rotation_projector(
+                        coords, self.ts.masses, mass_weighted=False, orthonormal=False
+                    )
+                    # Forces are covectors: use the dual of the displacement projector.
+                    rot = rot @ proj
+                else:
+                    cart_force = rot.reshape((-1,) + self.ts.coords.shape)
+                    local_force = cart_force[..., selected_atoms, :].reshape((len(cart_force), 1, -1))
+                    proj = nput.translation_rotation_projector(
+                        coords[..., selected_atoms, :], self.ts.masses[selected_atoms],
+                        mass_weighted=False, orthonormal=False
+                    )
+                    local_force = local_force @ proj
+                    cart_force = np.zeros_like(cart_force)
+                    cart_force[..., selected_atoms, :] = local_force.reshape((-1, len(selected_atoms), 3))
+                    rot = cart_force.reshape((len(cart_force), 1, -1))
                 if preserve_norm:
                     rot = nput.vec_normalize(rot) * norms
 
-            if remove_orientation:
+            if remove_orientation and selected_atoms is None:
                 rot = rot.reshape(rot.shape[:-2] + (1, -1))
                 _, dx = nput.orientation_expansion(
                     coords,
@@ -1879,7 +1901,7 @@ class ForceOptimizer:
                 # rot = rot @ proj
                 if preserve_norm:
                     norms = nput.vec_norms(rot)
-                rot = rot @ np.moveaxis(proj, -1, -2)
+                rot = rot @ proj
                 if preserve_norm:
                     rot = nput.vec_normalize(rot) * norms
 
@@ -1907,7 +1929,7 @@ class ForceOptimizer:
                               reoptimize_ts=True,
                               initial_ts_step=1,
                               num_ts_steps=3,
-                              initial_reactants_step=1,
+                              initial_reactants_step=None,
                               modify_forces=True,
                               apply_constraints=True,
                               reembed_displacements=None,
@@ -1929,6 +1951,15 @@ class ForceOptimizer:
                               flatten_res=True,
                               # displacement_generator=None,
                               **opts):
+
+        """Optimize under force with an optional initial reactant displacement.
+
+        If initial_reactants_step is None, use 1 for mass-weighted directions
+        and 1e-4 Bohr for Cartesian-normalized directions. Explicit values,
+        including zero, override this default.
+        """
+        if initial_reactants_step is None:
+            initial_reactants_step = 1 if mass_weight else 1e-4
 
         if logger is not None and logger is not False:
             logger = Logger.lookup(logger)
@@ -2058,8 +2089,10 @@ class ForceOptimizer:
                     t: ForceModifiedReactionData
                     j = neg_mag[0][neg_inv[j]]
                     res[i][j] = (
-                        rs_i.modify(coords=t.force_modified_reactant_geom),
-                        ts_i.modify(coords=t.force_modified_transition_state_geom),
+                        rs_i.modify(coords=t.force_modified_reactant_geom,
+                                    meta=t.optimizer_settings['reactant_optimization_metadata'].get('meta', {})),
+                        ts_i.modify(coords=t.force_modified_transition_state_geom,
+                                    meta=t.optimizer_settings['transition_state_optimization_metadata'].get('meta', {})),
                         t
                     )
 
@@ -2071,8 +2104,10 @@ class ForceOptimizer:
                     t: ForceModifiedReactionData
                     j = pos_mag[0][pos_inv[j]]
                     res[i][j] = (
-                        rs_i.modify(coords=t.force_modified_reactant_geom),
-                        ts_i.modify(coords=t.force_modified_transition_state_geom),
+                        rs_i.modify(coords=t.force_modified_reactant_geom,
+                                    meta=t.optimizer_settings['reactant_optimization_metadata'].get('meta', {})),
+                        ts_i.modify(coords=t.force_modified_transition_state_geom,
+                                    meta=t.optimizer_settings['transition_state_optimization_metadata'].get('meta', {})),
                         t
                     )
 
@@ -2153,8 +2188,10 @@ class ForceOptimizer:
                         fmrd = fmrd_steps[-1]
                         fmrd = fmrd._replace(predistorted_data=fmrd_steps)
 
-                        r = rs_init.modify(coords=fmrd.force_modified_reactant_geom)
-                        ts = ts_init.modify(coords=fmrd.force_modified_transition_state_geom)
+                        r = rs_init.modify(coords=fmrd.force_modified_reactant_geom,
+                                meta=fmrd.optimizer_settings['reactant_optimization_metadata'].get('meta', {}))
+                        ts = ts_init.modify(coords=fmrd.force_modified_transition_state_geom,
+                                meta=fmrd.optimizer_settings['transition_state_optimization_metadata'].get('meta', {}))
                     else:
                         if rigid:
                             _, force_vector = self.mode_force_function(mode,
@@ -2278,8 +2315,10 @@ class ForceOptimizer:
                                     predistorted_data=predistorted_data
                                 )
 
-                                r = rs_init.modify(coords=fmrd.force_modified_reactant_geom)
-                                ts = ts_init.modify(coords=fmrd.force_modified_transition_state_geom)
+                                r = rs_init.modify(coords=fmrd.force_modified_reactant_geom,
+                                meta=fmrd.optimizer_settings['reactant_optimization_metadata'].get('meta', {}))
+                                ts = ts_init.modify(coords=fmrd.force_modified_transition_state_geom,
+                                meta=fmrd.optimizer_settings['transition_state_optimization_metadata'].get('meta', {}))
                                 return [r, ts, fmrd]
 
                             if modify_forces:
@@ -2330,7 +2369,6 @@ class ForceOptimizer:
                                         return coords + d.reshape(-1, 3)
 
                                     ts = ts_init.optimize(gradient_modification_function=gradient_modification_function,
-                                                          max_iterations=max_iterations,
                                                           mode=optimizer_mode,
                                                           initialization_function=pre_displace,
                                                           # logger=True,
@@ -2358,12 +2396,21 @@ class ForceOptimizer:
                                                           ]) if apply_constraints else {}
                                                       ) | ts_opt_settings
 
+                                    if profile_generator == 'pys-ts':
+                                        if modify_forces and ts_opt_settings.get('optimizer') in (None, 'rsirfo', 'rsprfo'):
+                                            ts_opt_settings['optimizer_settings'] = dict(trust_update=False) | (
+                                                ts_opt_settings.get('optimizer_settings') or {}
+                                            )
+                                        # The profile contains all scan images; explicitly retrieve
+                                        # the optimized TS instead of the first scan endpoint.
+                                        ts_opt_settings['image_guess'] = ts_opt_settings.get(
+                                            'image_guess', num_ts_steps // 2
+                                        )
+
                                     images = [ts_init.modify(coords=t) for t in disp_t]
                                     rxn = Reaction(
                                         [images[0]],
-                                        [images[-1]],
-                                        optimize=False,
-                                        align=False
+                                        [images[-1]]
                                     )
 
                                     if 'dimer' in profile_generator:
@@ -2377,10 +2424,13 @@ class ForceOptimizer:
                                                                      climb=climb,
                                                                      energy_evaluator=self.ts.energy_evaluator)
 
-                                    new_images = prof.generate(base_images=[images[0], images[-1]],
+                                    new_images = prof.generate(base_images=images,
                                                                gradient_modification_function=gradient_modification_function,
                                                                **ts_opt_settings)
-                                    ts = new_images[0]
+                                    if profile_generator == 'pys-ts':
+                                        ts = new_images[ts_opt_settings['image_guess']]
+                                    else:
+                                        ts = new_images[0]
                             else:
                                 ts = ts_init
 
@@ -2392,6 +2442,11 @@ class ForceOptimizer:
                                         (0, 2),
                                         (1, 3)
                                     ]
+                                if modify_forces and optimizer_mode == 'pysis' and opts.get('method') == 'rfo':
+                                    # The added force changes the gradient while energies remain bare.
+                                    opts['optimizer_settings'] = dict(
+                                        line_search=False, trust_update=False, gdiis=False, gediis=False
+                                    ) | (opts.get('optimizer_settings') or {})
 
                                 def pre_displace(coords):
                                     dd = self.get_displacement_dirs(
@@ -2419,6 +2474,19 @@ class ForceOptimizer:
                             else:
                                 r = self.rs
 
+                        if not rigid:
+                            for species, molecule, requested in (
+                                    ('reactant', r, reoptimize_reactants),
+                                    ('transition_state', ts, reoptimize_ts)
+                            ):
+                                status = molecule.metadata.get('meta', {}).get('optimized')
+                                if requested and (status is None or not status):
+                                    raise RuntimeError(
+                                        f'{species} optimization has no confirmed convergence '
+                                        f'(mode={mode}, force={magnitude} Hartrees/BohrRadius); '
+                                        'refusing to save an unvalidated force-modified barrier'
+                                    )
+
                         fmrd = ForceModifiedReactionData(
                             atoms=self.ts.atoms,
                             reactant_geom=self.rs.coords,
@@ -2443,7 +2511,9 @@ class ForceOptimizer:
                                 max_iterations=max_iterations,
                                 initial_ts_step=initial_ts_step,
                                 num_ts_steps=num_ts_steps,
-                                initial_reactants_step=initial_reactants_step
+                                initial_reactants_step=initial_reactants_step,
+                                reactant_optimization_metadata=r.metadata,
+                                transition_state_optimization_metadata=ts.metadata
                             ) | opts
                         )
 
